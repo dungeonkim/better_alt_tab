@@ -1,13 +1,24 @@
 # better_alt_tab
 
-Windows-style MRU `Alt + Tab` with seamless cross-workspace cycling for [Omarchy](https://omarchy.org/) (Hyprland Lua).
+Windows-style MRU `Alt + Tab` with a **workspace-grouped live window preview overlay** for [Omarchy](https://omarchy.org/) (Hyprland Lua + Quickshell).
 
-## Behavior
+![Better Alt+Tab live preview switcher](preview.png)
 
-1. **First `Alt + Tab` (MRU within workspace)**: Selects the previously active window in the current workspace.
-2. **Release `Alt` to reset**: Releasing `Alt` ends the cycle and updates MRU history, so tapping `Alt + Tab` repeatedly toggles between your two most recent windows without leaving the workspace.
-3. **Hold `Alt` + keep pressing `Tab`**: Cycles through all remaining windows in the current workspace (without wrapping back to the starting window), then automatically moves to the first window of the next workspace and continues across all workspaces.
-4. **Reverse direction**: `Alt + Shift + Tab` cycles backward (and steps back if pressed mid-cycle).
+## Features & Behavior
+
+1. **Quick `Alt + Tab` tap (< 0.3s)**: Instantly switches to your **last active (MRU) window** across all workspaces without showing any overlay. Repeated quick taps toggle smoothly between your two most recent apps.
+2. **Hold `Alt` for 0.3s after `Alt + Tab`**: Opens the centered switcher overlay:
+   - **Workspace grouping**: Windows are grouped by workspace with the workspace number displayed in the top-left corner of each group.
+   - **Horizontal live previews**: Real-time window content previews (`ScreencopyView`) are laid out horizontally inside each workspace group, with crisp app icon fallback and **automatic card scaling** when many windows are open so everything stays visible on one screen.
+   - **Selected app title**: Shown at the top-center of the overlay along with its app icon and workspace pill.
+   - **Current workspace & current app indicators**: Highlights both your current workspace and starting app (`• Current`) alongside the active selection.
+3. **Full keyboard & mouse navigation while holding `Alt`**:
+   - `Tab` / `Shift + Tab`: First press selects the last active (MRU) window; subsequent presses move to the next / previous window in the list (same workspace first, then next workspace — matching `Alt + →` / `Alt + ←`).
+   - `←` `→` `↑` `↓`: Navigate spatially across previews and workspace rows (or jump between workspace groups on a single row).
+   - `1`–`9`, `0`: Jump directly to workspaces 1–10 (repeating the same number cycles windows inside that workspace; empty workspaces can also be selected).
+   - `W` or click `✕` (top-right of any preview): Close the selected or clicked window while keeping the switcher open.
+   - `Esc`: Cancel without switching.
+   - Release `Alt` (or press `Enter` / click a preview card): Focus the selected window or workspace and close.
 
 ## Quick Install
 
@@ -15,28 +26,24 @@ Windows-style MRU `Alt + Tab` with seamless cross-workspace cycling for [Omarchy
 curl -fsSL https://raw.githubusercontent.com/dungeonkim/better_alt_tab/main/install.sh | bash
 ```
 
-This installs `~/.config/hypr/better_alt_tab.lua`, adds `require("hypr.better_alt_tab").setup()` to `~/.config/hypr/bindings.lua`, and reloads Hyprland.
-
-## Manual Install
-
-1. Copy `better_alt_tab.lua` to `~/.config/hypr/better_alt_tab.lua`.
-2. Add the following to `~/.config/hypr/bindings.lua`:
-   ```lua
-   require("hypr.better_alt_tab").setup()
-   ```
-3. Reload Hyprland:
-   ```bash
-   hyprctl reload && hyprctl configerrors
-   ```
+This installs:
+- `~/.config/hypr/better_alt_tab.lua` (Hyprland Lua MRU & submap controller)
+- `~/.config/omarchy/plugins/dungeonkim.better-alt-tab/` (Omarchy Quickshell live preview overlay)
+- Adds `require("hypr.better_alt_tab").setup()` to `~/.config/hypr/bindings.lua`, enables the shell plugin, and reloads Hyprland.
 
 ## Options
 
 ```lua
 require("hypr.better_alt_tab").setup({
-  next_key = "ALT + TAB",          -- forward cycle keybind
-  prev_key = "ALT + SHIFT + TAB",  -- reverse cycle keybind
-  poll_ms = 30,                    -- Alt release fallback check interval (ms, active only while cycling)
-  keep_fullscreen_on_top = true,   -- lower allowed_over_fullscreen floating windows when focusing a fullscreen window
+  next_key = "ALT + TAB",                    -- forward cycle keybind
+  prev_key = "ALT + SHIFT + TAB",            -- reverse cycle keybind
+  overlay_delay_ms = 300,                    -- delay (ms) while holding Alt before showing the overlay
+  poll_ms = 30,                              -- Alt release fallback check interval (ms, active only during session)
+  keep_fullscreen_on_top = true,             -- lower allowed_over_fullscreen floating windows when focusing a fullscreen window
+  enable_overlay = true,                     -- set false for headless Alt+Tab without overlay
+  card_width = 232,                          -- base preview card width (logical px, auto-scales down when many windows are open)
+  card_height = 156,                         -- base preview card height (logical px)
+  overlay_plugin_id = "dungeonkim.better-alt-tab",
 })
 ```
 
@@ -48,4 +55,4 @@ curl -fsSL https://raw.githubusercontent.com/dungeonkim/better_alt_tab/main/unin
 
 ## Requirements
 
-- Omarchy OS (Hyprland with Lua configuration support: `hl.is_key_down`, `hl.timer`, `o.rebind`).
+- Omarchy OS (Hyprland with Lua configuration support & `omarchy-shell` Quickshell).

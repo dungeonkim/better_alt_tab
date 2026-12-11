@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "dungeonkim.better-alt-tab",
+  "name": "Better Alt+Tab",
+  "version": "2.0.0",
+  "author": "Kim Donggun (dungeonkim)",
+  "license": "MIT",
+  "description": "Windows-style Alt+Tab window switcher overlay grouped by workspace with live window screen previews.",
+  "kinds": [
+    "overlay"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "overlay": "Switcher.qml"
+  },
+  "tags": [
+    "hyprland",
+    "switcher",
+    "workspaces"
+  ]
+}

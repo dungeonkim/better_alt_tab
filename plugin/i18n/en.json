@@ -1,0 +1,11 @@
+{
+  "emptyWorkspace": "Workspace %1 (Empty)",
+  "currentBadge": "Current",
+  "workspacePrefix": "WS %1",
+  "untitledWindow": "Untitled",
+  "hintTab": "Tab",
+  "hintArrows": "Arrows",
+  "hintNumbers": "1-0 WS",
+  "hintClose": "W Close",
+  "hintCancel": "Esc"
+}

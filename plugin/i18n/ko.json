@@ -1,0 +1,11 @@
+{
+  "emptyWorkspace": "워크스페이스 %1 (비어 있음)",
+  "currentBadge": "현재",
+  "workspacePrefix": "WS %1",
+  "untitledWindow": "제목 없음",
+  "hintTab": "Tab",
+  "hintArrows": "방향키",
+  "hintNumbers": "1-0 워크스페이스",
+  "hintClose": "W 닫기",
+  "hintCancel": "Esc"
+}
