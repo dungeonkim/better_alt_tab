@@ -4,9 +4,19 @@ set -euo pipefail
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 HYPR_DIR="$CONFIG_HOME/hypr"
 TARGET_LUA="$HYPR_DIR/better_alt_tab.lua"
+HYPRLAND_LUA="$HYPR_DIR/hyprland.lua"
 BINDINGS_LUA="$HYPR_DIR/bindings.lua"
 PLUGIN_ID="dungeonkim.better-alt-tab"
 PLUGIN_DIR="$CONFIG_HOME/omarchy/plugins/$PLUGIN_ID"
+
+if [[ -f "$HYPRLAND_LUA" ]]; then
+  TMP_FILE="$(mktemp)"
+  grep -Fv 'patch_titlebar_minimize' "$HYPRLAND_LUA" \
+    | grep -Fv -- '-- Allow hyprbars minimize button to use better_alt_tab hide/unhide when enabled' \
+    > "$TMP_FILE" || true
+  mv "$TMP_FILE" "$HYPRLAND_LUA"
+  echo "Removed titlebar minimize hook from $HYPRLAND_LUA"
+fi
 
 if [[ -f "$BINDINGS_LUA" ]]; then
   TMP_FILE="$(mktemp)"

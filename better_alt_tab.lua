@@ -159,6 +159,37 @@ local function get_active_monitor_logical_size()
   return w, h, mon.name or ""
 end
 
+-- Optional pre-omarchy hook for ~/.config/hypr/hyprland.lua (installed automatically
+-- by install.sh before require("default.hypr.omarchy")) so the hyprbars titlebar
+-- minimize ("−") button works even when Omarchy's stock dock is disabled.
+-- Falls back to omarchy-hyprland-window-minimize if enable_minimize = false.
+function M.patch_titlebar_minimize()
+  local function wrap_hyprbars()
+    if hl.plugin and hl.plugin.hyprbars and type(hl.plugin.hyprbars.add_button) == "function"
+      and not hl.plugin.hyprbars._better_alt_tab_minimize_wrapped then
+      local orig_add = hl.plugin.hyprbars.add_button
+      hl.plugin.hyprbars._better_alt_tab_minimize_wrapped = true
+      hl.plugin.hyprbars.add_button = function(spec)
+        if type(spec) == "table" and spec.shape == "minimize" then
+          spec.action = "hyprctl eval \"if _better_alt_tab_minimize then _better_alt_tab_minimize('%WINDOW%') else hl.exec_cmd('omarchy-hyprland-window-minimize %WINDOW%') end\""
+        end
+        return orig_add(spec)
+      end
+    end
+  end
+
+  wrap_hyprbars()
+  if hl.plugin and type(hl.plugin.load) == "function" and not hl.plugin._better_alt_tab_load_wrapped then
+    local orig_load = hl.plugin.load
+    hl.plugin._better_alt_tab_load_wrapped = true
+    hl.plugin.load = function(...)
+      local res = orig_load(...)
+      wrap_hyprbars()
+      return res
+    end
+  end
+end
+
 function M.setup(opts)
   opts = opts or {}
   local next_key = opts.next_key or "ALT + TAB"
@@ -166,6 +197,15 @@ function M.setup(opts)
   local enable_super_tab = opts.enable_super_tab ~= false
   local super_next_key = opts.super_next_key or "SUPER + TAB"
   local super_prev_key = opts.super_prev_key or "SUPER + SHIFT + TAB"
+  local enable_edge_focus = opts.enable_edge_focus ~= false
+  local edge_focus_left_key = opts.edge_focus_left_key or "SUPER + LEFT"
+  local edge_focus_right_key = opts.edge_focus_right_key or "SUPER + RIGHT"
+  local enable_edge_move = opts.enable_edge_move ~= false
+  local edge_move_left_key = opts.edge_move_left_key or "SUPER + SHIFT + LEFT"
+  local edge_move_right_key = opts.edge_move_right_key or "SUPER + SHIFT + RIGHT"
+  local enable_minimize = opts.enable_minimize ~= false
+  local minimize_key = opts.minimize_key or "SUPER + M"
+  local unhide_key = opts.unhide_key or "SUPER + ALT + M"
   local poll_ms = opts.poll_ms or 30
   local overlay_delay_ms = opts.overlay_delay_ms ~= nil and opts.overlay_delay_ms or 300
   local keep_fullscreen_on_top = opts.keep_fullscreen_on_top ~= false
@@ -1441,6 +1481,410 @@ function M.setup(opts)
     hl.bind("ALT + Return", function() commit_session() end)
     hl.bind("Return", function() commit_session() end)
   end)
+
+  -- Shared horizontal neighbor helper for edge-aware focus and move bindings.
+  local function has_horizontal_neighbor(win, wins, dir)
+    local wx = extract_pos(win.at)
+    local ww = extract_size(win.size)
+    local wcx = wx + ww / 2
+    for _, other in ipairs(wins) do
+      if other.address ~= win.address then
+        local ox = extract_pos(other.at)
+        local ow = extract_size(other.size)
+        local ocx = ox + ow / 2
+        if dir == "r" and ocx > wcx + 10 then
+          return true
+        elseif dir == "l" and ocx < wcx - 10 then
+          return true
+        end
+      end
+    end
+    return false
+  end
+
+  local function get_tiled_workspace_windows(ws_id)
+    local out = {}
+    for _, w in ipairs(hl.get_workspace_windows(tostring(ws_id))) do
+      if w.mapped and not w.hidden and not w.floating and w.address then
+        table.insert(out, w)
+      end
+    end
+    return out
+  end
+
+  -- Optional feature: edge-aware horizontal focus browsing across occupied workspaces.
+  if enable_edge_focus then
+    local function pick_edge_window(wins, edge)
+      local sorted = {}
+      for _, w in ipairs(wins) do
+        local x, y = extract_pos(w.at)
+        local ww = extract_size(w.size)
+        table.insert(sorted, { win = w, cx = x + ww / 2, y = y })
+      end
+      table.sort(sorted, function(a, b)
+        if edge == "left" then
+          if math.abs(a.cx - b.cx) > 10 then return a.cx < b.cx end
+          return a.y < b.y
+        else
+          if math.abs(a.cx - b.cx) > 10 then return a.cx > b.cx end
+          return a.y < b.y
+        end
+      end)
+      return sorted[1] and sorted[1].win or nil
+    end
+
+    local function focus_or_next_workspace(dir)
+      local active = hl.get_active_window()
+      local active_ws = hl.get_active_workspace()
+      local active_mon = hl.get_active_monitor()
+      local mon_name = active_mon and active_mon.name or nil
+
+      local cur_ws_id = nil
+      if active and active.workspace and active.workspace.id and active.workspace.id > 0 then
+        cur_ws_id = active.workspace.id
+      elseif active_ws and active_ws.id and active_ws.id > 0 then
+        cur_ws_id = active_ws.id
+      end
+
+      if active and active.address and cur_ws_id then
+        local cur_wins = get_visible_workspace_windows(cur_ws_id)
+        if has_horizontal_neighbor(active, cur_wins, dir) then
+          hl.dispatch(hl.dsp.focus({ direction = dir }))
+          return
+        end
+      end
+
+      local occupied = {}
+      for _, ws in ipairs(hl.get_workspaces()) do
+        if ws.id and ws.id > 0 then
+          local same_mon = (not mon_name) or (not ws.monitor) or (ws.monitor.name == mon_name)
+          if same_mon then
+            local wins = get_visible_workspace_windows(ws.id)
+            if #wins > 0 then
+              table.insert(occupied, { id = ws.id, wins = wins })
+            end
+          end
+        end
+      end
+
+      if #occupied == 0 then
+        return
+      end
+
+      table.sort(occupied, function(a, b)
+        return a.id < b.id
+      end)
+
+      local target_entry = nil
+      if dir == "r" then
+        for _, entry in ipairs(occupied) do
+          if not cur_ws_id or entry.id > cur_ws_id then
+            target_entry = entry
+            break
+          end
+        end
+        target_entry = target_entry or occupied[1]
+      else
+        for i = #occupied, 1, -1 do
+          local entry = occupied[i]
+          if not cur_ws_id or entry.id < cur_ws_id then
+            target_entry = entry
+            break
+          end
+        end
+        target_entry = target_entry or occupied[#occupied]
+      end
+
+      if not target_entry or (cur_ws_id and target_entry.id == cur_ws_id) then
+        return
+      end
+
+      local target_win = pick_edge_window(target_entry.wins, dir == "r" and "left" or "right")
+      if target_win then
+        hl.dispatch(hl.dsp.focus({ window = "address:" .. target_win.address }))
+        hl.dispatch(hl.dsp.window.bring_to_top())
+      end
+    end
+
+    _G._better_alt_tab_edge_focus = focus_or_next_workspace
+
+    o.rebind(edge_focus_left_key, "Focus left window or previous workspace", function()
+      focus_or_next_workspace("l")
+    end, { repeating = true })
+
+    o.rebind(edge_focus_right_key, "Focus right window or next workspace", function()
+      focus_or_next_workspace("r")
+    end, { repeating = true })
+  else
+    _G._better_alt_tab_edge_focus = nil
+  end
+
+  -- Optional feature: edge-aware horizontal swap & cross-workspace window move.
+  if enable_edge_move then
+    local function swap_or_move_workspace(dir)
+      local active = hl.get_active_window()
+      if not active or not active.address or active.floating then
+        hl.dispatch(hl.dsp.window.swap({ direction = dir }))
+        return
+      end
+      local ws_id = active.workspace and active.workspace.id or nil
+      if not ws_id or ws_id <= 0 then
+        hl.dispatch(hl.dsp.window.swap({ direction = dir }))
+        return
+      end
+
+      local tiled = get_tiled_workspace_windows(ws_id)
+      if has_horizontal_neighbor(active, tiled, dir) then
+        hl.dispatch(hl.dsp.window.swap({ direction = dir }))
+        return
+      end
+
+      local block = math.floor((ws_id - 1) / 10)
+      local slot = ((ws_id - 1) % 10) + 1
+      local next_slot = slot + (dir == "r" and 1 or -1)
+      if next_slot < 1 or next_slot > 10 then
+        return
+      end
+
+      local target_ws_id = block * 10 + next_slot
+      local existing_target = get_tiled_workspace_windows(target_ws_id)
+      local moved_addr = active.address
+
+      hl.dispatch(hl.dsp.window.move({
+        workspace = tostring(target_ws_id),
+        follow = true,
+        window = "address:" .. moved_addr,
+      }))
+
+      if #existing_target == 0 then
+        return
+      end
+
+      local settle_dir = (dir == "r") and "l" or "r"
+      local function settle_edge(steps_left)
+        if steps_left <= 0 then
+          return
+        end
+        local wins = get_tiled_workspace_windows(target_ws_id)
+        local me = nil
+        for _, w in ipairs(wins) do
+          if w.address == moved_addr then
+            me = w
+            break
+          end
+        end
+        if not me then
+          return
+        end
+        if has_horizontal_neighbor(me, wins, settle_dir) then
+          hl.dispatch(hl.dsp.focus({ window = "address:" .. moved_addr }))
+          hl.dispatch(hl.dsp.window.swap({ direction = settle_dir }))
+          hl.timer(function()
+            settle_edge(steps_left - 1)
+          end, { type = "oneshot", timeout = 15 })
+        end
+      end
+
+      hl.timer(function()
+        settle_edge(#existing_target + 2)
+      end, { type = "oneshot", timeout = 20 })
+    end
+
+    _G._better_alt_tab_edge_move = swap_or_move_workspace
+
+    o.rebind(edge_move_left_key, "Swap window left or move to previous workspace", function()
+      swap_or_move_workspace("l")
+    end)
+
+    o.rebind(edge_move_right_key, "Swap window right or move to next workspace", function()
+      swap_or_move_workspace("r")
+    end)
+  else
+    _G._better_alt_tab_edge_move = nil
+  end
+
+  -- Optional feature: dock-independent hide/unhide (special:minimized + omarchy-minimized-from-<ws>).
+  if enable_minimize then
+    local MINIMIZED_WS = "special:minimized"
+    local TAG_PREFIX = "omarchy-minimized-from-"
+    local minimized_stack = {}
+
+    local function fmt_addr(addr)
+      if not addr then return nil end
+      local s = tostring(addr):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+      if s == "" then return nil end
+      if not s:match("^0x") then s = "0x" .. s end
+      return s
+    end
+
+    local function min_stack_remove(addr)
+      local target = fmt_addr(addr)
+      for i = #minimized_stack, 1, -1 do
+        if minimized_stack[i].address == target then
+          table.remove(minimized_stack, i)
+        end
+      end
+    end
+
+    local function min_stack_push(addr, ws_id)
+      local target = fmt_addr(addr)
+      if not target then return end
+      min_stack_remove(target)
+      table.insert(minimized_stack, 1, { address = target, workspace_id = ws_id })
+    end
+
+    local function parse_minimized_from_tag(win)
+      for _, tag in ipairs(win.tags or {}) do
+        local clean = tostring(tag):gsub("%*$", "")
+        local ws = clean:match("^omarchy%-minimized%-from%-(%d+)$")
+        if ws then
+          return tonumber(ws)
+        end
+      end
+      return nil
+    end
+
+    local function clear_minimized_tags(win)
+      local target = "address:" .. win.address
+      for _, tag in ipairs(win.tags or {}) do
+        local clean = tostring(tag):gsub("%*$", "")
+        if clean:match("^omarchy%-minimized%-from%-%d+$") then
+          hl.dispatch(hl.dsp.window.tag({ tag = "-" .. clean, window = target }))
+        end
+      end
+    end
+
+    local function find_any_window_by_addr(addr)
+      local wanted = fmt_addr(addr)
+      if not wanted then return nil end
+      for _, w in ipairs(hl.get_windows()) do
+        if fmt_addr(w.address) == wanted then
+          return w
+        end
+      end
+      return nil
+    end
+
+    local function get_minimized_windows()
+      local by_addr = {}
+      local list = {}
+      for _, w in ipairs(hl.get_workspace_windows(MINIMIZED_WS)) do
+        if w.mapped and w.address then
+          local na = fmt_addr(w.address)
+          by_addr[na] = w
+          table.insert(list, w)
+        end
+      end
+      return list, by_addr
+    end
+
+    local function unhide_window(current_ws_only)
+      local active_ws = hl.get_active_workspace()
+      local cur_ws_id = (active_ws and active_ws.id and active_ws.id > 0) and active_ws.id or nil
+      local list, by_addr = get_minimized_windows()
+      if #list == 0 then
+        return false
+      end
+
+      local chosen = nil
+      local restore_ws = nil
+
+      if cur_ws_id then
+        for _, entry in ipairs(minimized_stack) do
+          local w = by_addr[entry.address]
+          if w and (entry.workspace_id == cur_ws_id or parse_minimized_from_tag(w) == cur_ws_id) then
+            chosen = w
+            restore_ws = cur_ws_id
+            break
+          end
+        end
+        if not chosen then
+          for i = #list, 1, -1 do
+            local w = list[i]
+            if parse_minimized_from_tag(w) == cur_ws_id then
+              chosen = w
+              restore_ws = cur_ws_id
+              break
+            end
+          end
+        end
+      end
+
+      if not chosen and not current_ws_only then
+        for _, entry in ipairs(minimized_stack) do
+          local w = by_addr[entry.address]
+          if w then
+            chosen = w
+            restore_ws = parse_minimized_from_tag(w) or entry.workspace_id or cur_ws_id or 1
+            break
+          end
+        end
+        if not chosen then
+          chosen = list[#list]
+          restore_ws = parse_minimized_from_tag(chosen) or cur_ws_id or 1
+        end
+      end
+
+      if not chosen then
+        return false
+      end
+
+      local target = "address:" .. chosen.address
+      clear_minimized_tags(chosen)
+      min_stack_remove(chosen.address)
+      hl.dispatch(hl.dsp.window.move({ workspace = tostring(restore_ws), follow = true, window = target }))
+      hl.dispatch(hl.dsp.focus({ window = target }))
+      hl.dispatch(hl.dsp.window.bring_to_top())
+      return true
+    end
+
+    local function minimize_window(addr)
+      local win = addr and find_any_window_by_addr(addr) or hl.get_active_window()
+      if not win or not win.address or not win.workspace or not win.workspace.id or win.workspace.id <= 0 then
+        if not addr then
+          unhide_window(false)
+        end
+        return
+      end
+
+      local ws_id = win.workspace.id
+      local target = "address:" .. win.address
+
+      if win.pinned then
+        hl.dispatch(hl.dsp.window.pin({ window = target }))
+      end
+
+      clear_minimized_tags(win)
+      hl.dispatch(hl.dsp.window.tag({ tag = "+" .. TAG_PREFIX .. tostring(ws_id), window = target }))
+      min_stack_push(win.address, ws_id)
+      hl.dispatch(hl.dsp.window.move({ workspace = MINIMIZED_WS, follow = false, window = target }))
+      hl.dispatch(hl.dsp.focus({ workspace = tostring(ws_id) }))
+    end
+
+    hl.on("window.close", function(win)
+      if win and win.address then
+        min_stack_remove(win.address)
+      end
+    end)
+
+    _G._better_alt_tab_minimize = minimize_window
+    _G._better_alt_tab_unhide = function()
+      return unhide_window(false)
+    end
+
+    o.rebind(minimize_key, "Minimize window (or unhide when empty)", function()
+      minimize_window(nil)
+    end)
+
+    if unhide_key and unhide_key ~= "" then
+      o.bind(unhide_key, "Unhide last minimized window", function()
+        unhide_window(false)
+      end)
+    end
+  else
+    _G._better_alt_tab_minimize = nil
+    _G._better_alt_tab_unhide = nil
+  end
 end
 
 return M

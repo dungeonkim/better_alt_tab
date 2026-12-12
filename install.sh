@@ -5,8 +5,11 @@ REPO_RAW_URL="https://raw.githubusercontent.com/dungeonkim/better_alt_tab/main"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 HYPR_DIR="$CONFIG_HOME/hypr"
 TARGET_LUA="$HYPR_DIR/better_alt_tab.lua"
+HYPRLAND_LUA="$HYPR_DIR/hyprland.lua"
 BINDINGS_LUA="$HYPR_DIR/bindings.lua"
 REQUIRE_LINE='require("hypr.better_alt_tab").setup()'
+TITLEBAR_HOOK_COMMENT='-- Allow hyprbars minimize button to use better_alt_tab hide/unhide when enabled'
+TITLEBAR_HOOK_LINE='pcall(function() require("hypr.better_alt_tab").patch_titlebar_minimize() end)'
 
 PLUGIN_ID="dungeonkim.better-alt-tab"
 PLUGIN_DIR="$CONFIG_HOME/omarchy/plugins/$PLUGIN_ID"
@@ -61,6 +64,24 @@ if command -v omarchy-shell >/dev/null 2>&1; then
   echo "Enabled and reloaded Omarchy shell plugin ($PLUGIN_ID)."
 fi
 
+# Insert pre-omarchy titlebar minimize hook into hyprland.lua so the "−" button works even when stock dock is off.
+if [[ -f "$HYPRLAND_LUA" ]] && ! grep -Fq 'patch_titlebar_minimize' "$HYPRLAND_LUA"; then
+  if grep -Fq 'require("default.hypr.omarchy")' "$HYPRLAND_LUA"; then
+    TMP_HYPR="$(mktemp)"
+    awk -v comment="$TITLEBAR_HOOK_COMMENT" -v hook="$TITLEBAR_HOOK_LINE" '
+      !done && index($0, "require(\"default.hypr.omarchy\")") {
+        print comment
+        print hook
+        print ""
+        done = 1
+      }
+      { print }
+    ' "$HYPRLAND_LUA" > "$TMP_HYPR"
+    mv "$TMP_HYPR" "$HYPRLAND_LUA"
+    echo "Added titlebar minimize hook to $HYPRLAND_LUA"
+  fi
+fi
+
 if [[ ! -f "$BINDINGS_LUA" ]]; then
   printf '%s\n' "$REQUIRE_LINE" > "$BINDINGS_LUA"
   echo "Created $BINDINGS_LUA with better_alt_tab setup"
@@ -82,4 +103,4 @@ if command -v hyprctl >/dev/null 2>&1; then
   echo "Reloaded Hyprland configuration cleanly."
 fi
 
-echo "Done! Tap Alt+Tab for instant MRU switch, or hold Alt for 0.3s to open the live preview switcher."
+echo "Done! Try Alt+Tab (0.3s hold for live preview), Super+Tab, Super+←/→, Super+Shift+←/→, and Super+M."
