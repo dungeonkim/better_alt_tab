@@ -458,6 +458,9 @@ Item {
                   text: {
                     if (root.selectedWorkspaceId <= 0) return ""
                     var base = strings.t("workspacePrefix").arg(Commons.I18n.formatNumber(root.selectedWorkspaceId))
+                    if (overlayWin.selectedWin && overlayWin.selectedWin.minimized) {
+                      return base + " · " + strings.t("hiddenBadge")
+                    }
                     if (root.selectedWorkspaceId === root.originWorkspaceId) {
                       return base + " · " + strings.t("currentBadge")
                     }
@@ -579,6 +582,7 @@ Item {
                             toplevel: root.toplevelForAddress(modelData.address)
                             appIconSource: root.resolveIconForWindow(modelData.windowClass, modelData.initialClass)
                             currentBadgeText: strings.t("currentBadge")
+                            hiddenBadgeText: strings.t("hiddenBadge")
                             untitledText: strings.t("untitledWindow")
                             cardWidth: overlayWin.cardWidth
                             cardHeight: overlayWin.cardHeight

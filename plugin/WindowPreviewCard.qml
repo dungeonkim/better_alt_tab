@@ -13,12 +13,15 @@ Item {
   required property var toplevel
   required property string appIconSource
   required property string currentBadgeText
+  required property string hiddenBadgeText
   required property string untitledText
   required property int cardWidth
   required property int cardHeight
   required property bool isSelected
   required property bool isOrigin
   required property bool liveCapture
+
+  readonly property bool isMinimized: !!(windowData && windowData.minimized === true)
 
   signal clicked(string address)
   signal hovered(string address)
@@ -98,11 +101,16 @@ Item {
       anchors.centerIn: parent
       width: card.previewDim.width
       height: card.previewDim.height
+      opacity: card.isMinimized ? (card.isSelected ? 0.92 : 0.56) : 1.0
       layer.enabled: card.hasLivePreview
       layer.smooth: true
       layer.effect: MultiEffect {
         maskEnabled: true
         maskSource: previewMask
+      }
+
+      Behavior on opacity {
+        NumberAnimation { duration: Style.duration(110); easing.type: Easing.OutCubic }
       }
 
       ScreencopyView {
@@ -191,6 +199,45 @@ Item {
         }
       }
     }
+    // Hidden-app badge in top-left corner when the window is minimized.
+    Rectangle {
+      visible: !card.isOrigin && card.isMinimized
+      anchors.top: parent.top
+      anchors.left: parent.left
+      anchors.margins: Style.space(4)
+      height: Style.space(16)
+      width: hiddenBadgeRow.implicitWidth + Style.space(8)
+      radius: height / 2
+      color: Util.alpha(Commons.Color.background, 0.86)
+      border.width: 1
+      border.color: Util.alpha(Commons.Color.foreground, 0.32)
+
+      Row {
+        id: hiddenBadgeRow
+        anchors.centerIn: parent
+        spacing: Style.space(4)
+
+        Text {
+          anchors.verticalCenter: parent.verticalCenter
+          textFormat: Text.PlainText
+          text: "\u2212"
+          color: Util.alpha(Commons.Color.popups.text, 0.80)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          font.bold: true
+        }
+
+        Text {
+          anchors.verticalCenter: parent.verticalCenter
+          textFormat: Text.PlainText
+          text: card.hiddenBadgeText
+          color: Util.alpha(Commons.Color.popups.text, 0.85)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          font.bold: true
+        }
+      }
+    }
   }
 
   // Bottom app icon + window title caption.
@@ -223,7 +270,9 @@ Item {
       elide: Text.ElideRight
       textFormat: Text.PlainText
       text: card.displayTitle
-      color: card.isSelected ? Commons.Color.popups.text : Util.alpha(Commons.Color.popups.text, 0.82)
+      color: card.isSelected
+        ? Commons.Color.popups.text
+        : Util.alpha(Commons.Color.popups.text, card.isMinimized ? 0.58 : 0.82)
       font.family: Style.font.family
       font.pixelSize: Style.font.bodySmall
       font.bold: card.isSelected

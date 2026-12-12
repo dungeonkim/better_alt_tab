@@ -59,6 +59,7 @@ function sanitizeWindow(raw) {
     height: Math.max(0, toInt(raw.height, 0)),
     isOrigin: raw.isOrigin === true,
     isSelected: raw.isSelected === true,
+    minimized: raw.minimized === true,
     fullscreen: raw.fullscreen === true,
     floating: raw.floating === true
   }
@@ -136,7 +137,7 @@ function parseStatePayload(rawText) {
       var grp = rGroups[kg]
       var winAddrs = []
       for (var kw = 0; kw < grp.windows.length; kw++) {
-        winAddrs.push(grp.windows[kw].normAddress)
+        winAddrs.push(grp.windows[kw].normAddress + (grp.windows[kw].minimized ? "m" : ""))
       }
       rowParts.push(grp.workspaceId + ":" + (grp.isCurrent ? "c" : "") + (grp.isEmpty ? "e" : winAddrs.join(",")))
     }

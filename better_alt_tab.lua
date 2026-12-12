@@ -200,9 +200,13 @@ function M.setup(opts)
   local enable_edge_focus = opts.enable_edge_focus ~= false
   local edge_focus_left_key = opts.edge_focus_left_key or "SUPER + LEFT"
   local edge_focus_right_key = opts.edge_focus_right_key or "SUPER + RIGHT"
+  local edge_focus_up_key = opts.edge_focus_up_key or "SUPER + UP"
+  local edge_focus_down_key = opts.edge_focus_down_key or "SUPER + DOWN"
   local enable_edge_move = opts.enable_edge_move ~= false
   local edge_move_left_key = opts.edge_move_left_key or "SUPER + SHIFT + LEFT"
   local edge_move_right_key = opts.edge_move_right_key or "SUPER + SHIFT + RIGHT"
+  local edge_move_up_key = opts.edge_move_up_key or "SUPER + SHIFT + UP"
+  local edge_move_down_key = opts.edge_move_down_key or "SUPER + SHIFT + DOWN"
   local enable_minimize = opts.enable_minimize ~= false
   local minimize_key = opts.minimize_key or "SUPER + M"
   local unhide_key = opts.unhide_key or "SUPER + ALT + M"
@@ -275,6 +279,599 @@ function M.setup(opts)
     if initial and initial.address then
       mru_push(initial.address)
     end
+  end
+
+  -- Shared horizontal geometry & minimized-window state/helpers used by Alt+Tab,
+  -- Super+Tab, edge focus/move, and dock-independent minimize/unhide.
+  local MINIMIZED_WS = "special:minimized"
+  local MIN_TAG_PREFIX = "omarchy-minimized-from-"
+  local X_TAG_PREFIX = "better-alt-tab-x-"
+  local Y_TAG_PREFIX = "better-alt-tab-y-"
+  local SLOT_TAG_PREFIX = "better-alt-tab-slot-"
+  local ANIM_TAG = "better-alt-tab-minimizing"
+
+  local minimized_stack = {}
+  local minimized_meta = {}
+  local cached_geom = {}
+  local last_hidden_toggle = nil
+  local hidden_grace_seq = 0
+
+  local function fmt_addr(addr)
+    if not addr then return nil end
+    local s = tostring(addr):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    if s == "" then return nil end
+    if not s:match("^0x") then s = "0x" .. s end
+    return s
+  end
+
+  local function record_non_fs_geom(win)
+    if not win or not win.address or not win.mapped then return end
+    if (win.fullscreen or 0) ~= 0 then return end
+    if win.workspace and tostring(win.workspace.name or "") == MINIMIZED_WS then return end
+    local x, y = extract_pos(win.at)
+    local w, h = extract_size(win.size)
+    if w > 0 and h > 0 then
+      cached_geom[fmt_addr(win.address)] = {
+        x = x,
+        y = y,
+        w = w,
+        h = h,
+        cx = x + w / 2,
+        cy = y + h / 2,
+      }
+    end
+  end
+
+  local function get_effective_rect(win)
+    if not win then return 0, 0, 0, 0 end
+    if (win.fullscreen or 0) == 0 then
+      record_non_fs_geom(win)
+      local x, y = extract_pos(win.at)
+      local w, h = extract_size(win.size)
+      return x, y, w, h
+    end
+    local saved = win.address and cached_geom[fmt_addr(win.address)] or nil
+    if saved then
+      return saved.x, saved.y, saved.w, saved.h
+    end
+    local x, y = extract_pos(win.at)
+    local w, h = extract_size(win.size)
+    return x, y, w, h
+  end
+
+  local function get_effective_top_left(win)
+    local x, y = get_effective_rect(win)
+    return x, y
+  end
+
+  -- Find the directly adjacent vertical neighbor ("u" above or "d" below) on the same workspace.
+  -- Requires horizontal overlap (> 10px), picks the vertically closest adjacent window first,
+  -- then largest horizontal overlap (leftmost tie-break).
+  local function find_vertical_neighbor(active, wins, dir)
+    if not active or not active.address then return nil end
+    local ax, ay, aw, ah = get_effective_rect(active)
+    local a_right = ax + aw
+    local a_bottom = ay + ah
+    local best = nil
+    local best_gap = math.huge
+    local best_overlap = -1
+    local best_x = math.huge
+
+    for _, other in ipairs(wins) do
+      if other.address and other.address ~= active.address then
+        local ox, oy, ow, oh = get_effective_rect(other)
+        local o_right = ox + ow
+        local o_bottom = oy + oh
+        local overlap = math.min(a_right, o_right) - math.max(ax, ox)
+        if overlap > 10 then
+          local is_dir = false
+          local gap = math.huge
+          if dir == "d" and oy >= a_bottom - 24 and o_bottom > a_bottom + 10 then
+            is_dir = true
+            gap = math.max(0, oy - a_bottom)
+          elseif dir == "u" and o_bottom <= ay + 24 and oy < ay - 10 then
+            is_dir = true
+            gap = math.max(0, ay - o_bottom)
+          end
+
+          if is_dir then
+            local better = false
+            if gap + 20 < best_gap then
+              better = true
+            elseif math.abs(gap - best_gap) <= 20 then
+              if overlap > best_overlap + 10 then
+                better = true
+              elseif math.abs(overlap - best_overlap) <= 10 and ox < best_x then
+                better = true
+              end
+            end
+            if better then
+              best = other
+              best_gap = gap
+              best_overlap = overlap
+              best_x = ox
+            end
+          end
+        end
+      end
+    end
+
+    return best
+  end
+
+  local function is_scrolling_workspace(ws_id)
+    if not ws_id or ws_id <= 0 then return false end
+    local ws = hl.get_workspace(tostring(ws_id))
+    return ws ~= nil and tostring(ws.tiled_layout or "") == "scrolling"
+  end
+
+  -- Reading-order comparator:
+  -- - Scrolling workspaces: left-to-right columns (x ascending), then top-to-bottom (y ascending).
+  -- - Tiled/dwindle workspaces: top-to-bottom by top edge y (12px row tolerance), then left-to-right by x.
+  local function compare_reading_order(a, b, is_scrolling)
+    local ax, ay = a.sort_x or a.x or 0, a.sort_y or a.y or 0
+    local bx, by = b.sort_x or b.x or 0, b.sort_y or b.y or 0
+    if is_scrolling then
+      if math.abs(ax - bx) > 12 then
+        return ax < bx
+      end
+      if math.abs(ay - by) > 12 then
+        return ay < by
+      end
+    else
+      if math.abs(ay - by) > 12 then
+        return ay < by
+      end
+      if math.abs(ax - bx) > 12 then
+        return ax < bx
+      end
+    end
+    return norm_addr(a.address) < norm_addr(b.address)
+  end
+
+  local function sort_ws_windows_reading_order(wins, ws_id)
+    local is_scrolling = is_scrolling_workspace(ws_id)
+    local entries = {}
+    for _, w in ipairs(wins) do
+      local x, y = get_effective_top_left(w)
+      table.insert(entries, { win = w, address = w.address, sort_x = x, sort_y = y })
+    end
+    table.sort(entries, function(a, b)
+      return compare_reading_order(a, b, is_scrolling)
+    end)
+    return entries
+  end
+
+  -- Seed cached_geom for all currently non-fullscreen windows.
+  for _, win in ipairs(hl.get_windows()) do
+    record_non_fs_geom(win)
+  end
+
+  local function clear_hidden_toggle()
+    last_hidden_toggle = nil
+  end
+
+  local function min_stack_remove(addr)
+    local target = fmt_addr(addr)
+    if not target then return end
+    for i = #minimized_stack, 1, -1 do
+      if minimized_stack[i].address == target then
+        table.remove(minimized_stack, i)
+      end
+    end
+    minimized_meta[target] = nil
+    if last_hidden_toggle and last_hidden_toggle.address == target then
+      last_hidden_toggle = nil
+    end
+  end
+
+  local function min_stack_push(addr, ws_id, cx, cy, slot_idx, is_floating)
+    local target = fmt_addr(addr)
+    if not target then return end
+    min_stack_remove(target)
+    table.insert(minimized_stack, 1, { address = target, workspace_id = ws_id })
+    minimized_meta[target] = {
+      ws_id = ws_id,
+      cx = cx,
+      cy = cy,
+      slot_idx = slot_idx,
+      floating = is_floating == true,
+    }
+  end
+
+  local function parse_minimized_from_tag(win)
+    for _, tag in ipairs(win.tags or {}) do
+      local clean = tostring(tag):gsub("%*$", "")
+      local ws = clean:match("^omarchy%-minimized%-from%-(%d+)$")
+      if ws then
+        return tonumber(ws)
+      end
+    end
+    return nil
+  end
+
+  local function parse_saved_x_tag(win)
+    for _, tag in ipairs(win.tags or {}) do
+      local clean = tostring(tag):gsub("%*$", "")
+      local x = clean:match("^better%-alt%-tab%-x%-(%-?%d+)$")
+      if x then
+        return tonumber(x)
+      end
+    end
+    return nil
+  end
+
+  local function parse_saved_y_tag(win)
+    for _, tag in ipairs(win.tags or {}) do
+      local clean = tostring(tag):gsub("%*$", "")
+      local y = clean:match("^better%-alt%-tab%-y%-(%-?%d+)$")
+      if y then
+        return tonumber(y)
+      end
+    end
+    return nil
+  end
+
+  local function parse_saved_slot_tag(win)
+    for _, tag in ipairs(win.tags or {}) do
+      local clean = tostring(tag):gsub("%*$", "")
+      local s = clean:match("^better%-alt%-tab%-slot%-(%d+)$")
+      if s then
+        return tonumber(s)
+      end
+    end
+    return nil
+  end
+
+  local function clear_minimized_tags(win)
+    local target = "address:" .. win.address
+    for _, tag in ipairs(win.tags or {}) do
+      local clean = tostring(tag):gsub("%*$", "")
+      if clean:match("^omarchy%-minimized%-from%-%d+$")
+        or clean:match("^better%-alt%-tab%-x%-")
+        or clean:match("^better%-alt%-tab%-y%-")
+        or clean:match("^better%-alt%-tab%-slot%-%d+$") then
+        hl.dispatch(hl.dsp.window.tag({ tag = "-" .. clean, window = target }))
+      end
+    end
+  end
+
+  local function find_any_window_by_addr(addr)
+    local wanted = fmt_addr(addr)
+    if not wanted then return nil end
+    for _, w in ipairs(hl.get_windows()) do
+      if fmt_addr(w.address) == wanted then
+        return w
+      end
+    end
+    return nil
+  end
+
+  local function is_window_minimized(win)
+    if not win or not win.workspace then return false end
+    return tostring(win.workspace.name or "") == MINIMIZED_WS
+  end
+
+  local function get_minimized_windows()
+    local by_addr = {}
+    local list = {}
+    for _, w in ipairs(hl.get_workspace_windows(MINIMIZED_WS)) do
+      if w.mapped and w.address then
+        local na = fmt_addr(w.address)
+        by_addr[na] = w
+        table.insert(list, w)
+      end
+    end
+    return list, by_addr
+  end
+
+  local function get_tiled_workspace_windows(ws_id)
+    local out = {}
+    for _, w in ipairs(hl.get_workspace_windows(tostring(ws_id))) do
+      if w.mapped and not w.hidden and not w.floating and w.address then
+        table.insert(out, w)
+      end
+    end
+    return out
+  end
+
+  local function has_horizontal_neighbor(win, wins, dir)
+    local wx = extract_pos(win.at)
+    local ww = extract_size(win.size)
+    local wcx = wx + ww / 2
+    for _, other in ipairs(wins) do
+      if other.address ~= win.address then
+        local ox = extract_pos(other.at)
+        local ow = extract_size(other.size)
+        local ocx = ox + ow / 2
+        if dir == "r" and ocx > wcx + 10 then
+          return true
+        elseif dir == "l" and ocx < wcx - 10 then
+          return true
+        end
+      end
+    end
+    return false
+  end
+
+  local function notify_taskbar_refresh()
+    hl.timer(function()
+      hl.exec_cmd("omarchy-shell -q dungeonkim.workspace-taskbar refresh")
+    end, { type = "oneshot", timeout = 50 })
+  end
+
+  local function unset_window_fullscreen(win)
+    if not win or not win.address then return false end
+    local fs = win.fullscreen or 0
+    if fs == 1 then
+      hl.dispatch(hl.dsp.window.fullscreen({ mode = "maximized", action = "unset", window = "address:" .. win.address }))
+      return true
+    elseif fs == 2 then
+      hl.dispatch(hl.dsp.window.fullscreen({ mode = "fullscreen", action = "unset", window = "address:" .. win.address }))
+      return true
+    end
+    return false
+  end
+
+  local function unset_workspace_fullscreen(ws_id)
+    local changed = false
+    for _, w in ipairs(hl.get_workspace_windows(tostring(ws_id))) do
+      if w.mapped and not w.hidden and (w.fullscreen or 0) ~= 0 then
+        if unset_window_fullscreen(w) then
+          changed = true
+        end
+      end
+    end
+    return changed
+  end
+
+  -- Ripple-swap `moved_addr` step-by-step to `target_idx` (1 = start, -1 = end) in the
+  -- workspace's reading order, preserving the exact relative order of all existing windows.
+  local function ripple_window_to_index(moved_addr, ws_id, target_idx, steps_left, on_done)
+    if steps_left <= 0 then
+      if on_done then on_done() end
+      return
+    end
+    if unset_workspace_fullscreen(ws_id) then
+      hl.timer(function()
+        ripple_window_to_index(moved_addr, ws_id, target_idx, steps_left, on_done)
+      end, { type = "oneshot", timeout = 25 })
+      return
+    end
+    local wins = get_tiled_workspace_windows(ws_id)
+    local entries = sort_ws_windows_reading_order(wins, ws_id)
+    local count = #entries
+    if count <= 1 then
+      if on_done then on_done() end
+      return
+    end
+    local cur_idx = nil
+    for i, e in ipairs(entries) do
+      if e.address == moved_addr then
+        cur_idx = i
+        break
+      end
+    end
+    if not cur_idx then
+      if on_done then on_done() end
+      return
+    end
+
+    local desired = (target_idx == -1) and count or math.max(1, math.min(count, target_idx))
+    if cur_idx == desired then
+      if on_done then on_done() end
+      return
+    end
+
+    local neighbor_idx = (cur_idx > desired) and (cur_idx - 1) or (cur_idx + 1)
+    local neighbor = entries[neighbor_idx]
+    if not neighbor then
+      if on_done then on_done() end
+      return
+    end
+
+    hl.dispatch(hl.dsp.focus({ window = "address:" .. moved_addr }))
+    hl.dispatch(hl.dsp.window.swap({ target = "address:" .. neighbor.address }))
+    hl.timer(function()
+      ripple_window_to_index(moved_addr, ws_id, target_idx, steps_left - 1, on_done)
+    end, { type = "oneshot", timeout = 20 })
+  end
+
+  local function restore_minimized_window(win_or_addr, override_ws_id)
+    local win = (type(win_or_addr) == "string") and find_any_window_by_addr(win_or_addr) or win_or_addr
+    if not win or not win.address then
+      return false
+    end
+
+    clear_hidden_toggle()
+
+    local na = fmt_addr(win.address)
+    local meta = minimized_meta[na]
+    local active_ws = hl.get_active_workspace()
+    local cur_ws_id = (active_ws and active_ws.id and active_ws.id > 0) and active_ws.id or 1
+
+    local restore_ws = override_ws_id
+      or parse_minimized_from_tag(win)
+      or (meta and meta.ws_id)
+      or cur_ws_id
+    local slot_idx = (meta and meta.slot_idx) or parse_saved_slot_tag(win)
+    local was_floating = win.floating == true or (meta and meta.floating == true)
+
+    local target = "address:" .. win.address
+    local moved_addr = win.address
+
+    clear_minimized_tags(win)
+    min_stack_remove(moved_addr)
+    unset_workspace_fullscreen(restore_ws)
+
+    -- Keep slide-bottom animation tag during unhide so the window rises smoothly
+    -- up from the bottom taskbar, then clear the tag once the animation settles.
+    hl.dispatch(hl.dsp.window.tag({ tag = "+" .. ANIM_TAG, window = target }))
+
+    -- Always use follow = false (movetoworkspacesilent) so moving a non-active window
+    -- from special:minimized into the already-active workspace always succeeds in Hyprland.
+    hl.dispatch(hl.dsp.window.move({ workspace = tostring(restore_ws), follow = false, window = target }))
+    if cur_ws_id ~= restore_ws then
+      hl.dispatch(hl.dsp.focus({ workspace = tostring(restore_ws) }))
+    end
+    hl.dispatch(hl.dsp.focus({ window = target }))
+    hl.dispatch(hl.dsp.window.bring_to_top())
+    mru_push(moved_addr)
+
+    hl.timer(function()
+      local cur = find_any_window_by_addr(moved_addr)
+      if cur and not is_window_minimized(cur) then
+        hl.dispatch(hl.dsp.window.tag({ tag = "-" .. ANIM_TAG, window = "address:" .. cur.address }))
+      end
+    end, { type = "oneshot", timeout = 350 })
+
+    if not was_floating and slot_idx and slot_idx >= 1 then
+      hl.timer(function()
+        local wins = get_tiled_workspace_windows(restore_ws)
+        if #wins > 1 then
+          ripple_window_to_index(moved_addr, restore_ws, slot_idx, #wins + 2, notify_taskbar_refresh)
+        else
+          notify_taskbar_refresh()
+        end
+      end, { type = "oneshot", timeout = 25 })
+    else
+      notify_taskbar_refresh()
+    end
+    return true
+  end
+
+  local function unhide_window(current_ws_only)
+    local active_ws = hl.get_active_workspace()
+    local cur_ws_id = (active_ws and active_ws.id and active_ws.id > 0) and active_ws.id or nil
+    local list, by_addr = get_minimized_windows()
+    if #list == 0 then
+      return false
+    end
+
+    local chosen = nil
+    local restore_ws = nil
+
+    if cur_ws_id then
+      for _, entry in ipairs(minimized_stack) do
+        local w = by_addr[entry.address]
+        if w and (entry.workspace_id == cur_ws_id or parse_minimized_from_tag(w) == cur_ws_id) then
+          chosen = w
+          restore_ws = cur_ws_id
+          break
+        end
+      end
+      if not chosen then
+        for i = #list, 1, -1 do
+          local w = list[i]
+          if parse_minimized_from_tag(w) == cur_ws_id then
+            chosen = w
+            restore_ws = cur_ws_id
+            break
+          end
+        end
+      end
+    end
+
+    if not chosen and not current_ws_only then
+      for _, entry in ipairs(minimized_stack) do
+        local w = by_addr[entry.address]
+        if w then
+          chosen = w
+          restore_ws = parse_minimized_from_tag(w) or entry.workspace_id or cur_ws_id or 1
+          break
+        end
+      end
+      if not chosen then
+        chosen = list[#list]
+        restore_ws = parse_minimized_from_tag(chosen) or cur_ws_id or 1
+      end
+    end
+
+    if not chosen then
+      return false
+    end
+
+    return restore_minimized_window(chosen, restore_ws)
+  end
+
+  local function minimize_window(addr)
+    -- If triggered by SUPER+M (no explicit addr) immediately after hiding a window,
+    -- toggle that same window back into view (even if another window exists on the workspace).
+    if not addr and last_hidden_toggle then
+      local active_ws = hl.get_active_workspace()
+      local cur_ws_id = (active_ws and active_ws.id and active_ws.id > 0) and active_ws.id or nil
+      local _, by_addr = get_minimized_windows()
+      local toggle_win = by_addr[last_hidden_toggle.address]
+      if toggle_win and (not cur_ws_id or cur_ws_id == last_hidden_toggle.ws_id) then
+        restore_minimized_window(toggle_win, last_hidden_toggle.ws_id)
+        return
+      end
+      clear_hidden_toggle()
+    end
+
+    local win = addr and find_any_window_by_addr(addr) or hl.get_active_window()
+    if not win or not win.address or not win.workspace or not win.workspace.id or win.workspace.id <= 0 then
+      if not addr then
+        unhide_window(false)
+      end
+      return
+    end
+
+    local ws_id = win.workspace.id
+    local target = "address:" .. win.address
+
+    -- Measure top-left position & 1-based reading-order slot before hiding so taskbar, Alt+Tab,
+    -- and unhide all preserve the window's exact position.
+    local ex, ey = get_effective_top_left(win)
+    local sx = math.floor(ex)
+    local sy = math.floor(ey)
+    local slot_idx = nil
+
+    if not win.floating then
+      local tiled = get_tiled_workspace_windows(ws_id)
+      local entries = sort_ws_windows_reading_order(tiled, ws_id)
+      for i, e in ipairs(entries) do
+        if e.address == win.address then
+          slot_idx = i
+          break
+        end
+      end
+    end
+
+    if win.pinned then
+      hl.dispatch(hl.dsp.window.pin({ window = target }))
+    end
+
+    clear_minimized_tags(win)
+    hl.dispatch(hl.dsp.window.tag({ tag = "+" .. ANIM_TAG, window = target }))
+    hl.dispatch(hl.dsp.window.tag({ tag = "+" .. MIN_TAG_PREFIX .. tostring(ws_id), window = target }))
+    hl.dispatch(hl.dsp.window.tag({ tag = "+" .. X_TAG_PREFIX .. tostring(sx), window = target }))
+    hl.dispatch(hl.dsp.window.tag({ tag = "+" .. Y_TAG_PREFIX .. tostring(sy), window = target }))
+    if slot_idx then
+      hl.dispatch(hl.dsp.window.tag({ tag = "+" .. SLOT_TAG_PREFIX .. tostring(slot_idx), window = target }))
+    end
+
+    min_stack_push(win.address, ws_id, sx, sy, slot_idx, win.floating)
+
+    hidden_grace_seq = hidden_grace_seq + 1
+    local gseq = hidden_grace_seq
+    last_hidden_toggle = {
+      address = fmt_addr(win.address),
+      ws_id = ws_id,
+      grace = true,
+      fallback_addr = nil,
+    }
+    hl.timer(function()
+      if hidden_grace_seq == gseq and last_hidden_toggle then
+        last_hidden_toggle.grace = false
+        local cur = hl.get_active_window()
+        last_hidden_toggle.fallback_addr = cur and cur.address or nil
+      end
+    end, { type = "oneshot", timeout = 250 })
+
+    hl.dispatch(hl.dsp.window.move({ workspace = MINIMIZED_WS, follow = false, window = target }))
+    hl.dispatch(hl.dsp.focus({ workspace = tostring(ws_id) }))
+    notify_taskbar_refresh()
   end
 
   local session = {
@@ -532,6 +1129,7 @@ function M.setup(opts)
             height = w.height,
             isOrigin = (w.address == session.origin_addr),
             isSelected = (w.address == session.selected_addr),
+            minimized = w.minimized == true,
             fullscreen = w.fullscreen,
             floating = w.floating,
           })
@@ -622,20 +1220,43 @@ function M.setup(opts)
     end
   end
 
+  local function fs_mode_name(fs)
+    if fs == 1 then return "maximized" end
+    if fs == 2 then return "fullscreen" end
+    return nil
+  end
+
   local function focus_window_address(addr)
     if not addr or addr == "" then
       return false
     end
     -- Verify the window still exists before focusing.
-    local exists = false
+    local target_win = nil
     for _, w in ipairs(hl.get_windows()) do
       if w.address == addr and w.mapped then
-        exists = true
+        target_win = w
         break
       end
     end
-    if not exists then
+    if not target_win then
       return false
+    end
+
+    local cur = hl.get_active_window()
+    local cur_ws_id = cur and cur.workspace and cur.workspace.id or nil
+    local tgt_ws_id = target_win.workspace and target_win.workspace.id or nil
+    local cur_fs = cur and (cur.fullscreen or 0) or 0
+    local mode = fs_mode_name(cur_fs)
+
+    -- If switching to another window on the SAME workspace while the current window
+    -- is maximized or fullscreen, transfer that mode cleanly to the target window.
+    if mode and cur and cur.address ~= target_win.address and cur_ws_id and cur_ws_id == tgt_ws_id then
+      record_non_fs_geom(target_win)
+      hl.dispatch(hl.dsp.window.fullscreen({ mode = mode, action = "unset", window = "address:" .. cur.address }))
+      hl.dispatch(hl.dsp.focus({ window = "address:" .. addr }))
+      hl.dispatch(hl.dsp.window.bring_to_top())
+      hl.dispatch(hl.dsp.window.fullscreen({ mode = mode, action = "set", window = "address:" .. addr }))
+      return true
     end
 
     hl.dispatch(hl.dsp.focus({ window = "address:" .. addr }))
@@ -664,11 +1285,16 @@ function M.setup(opts)
     local target_addr = session.selected_addr
     local target_ws_id = session.selected_ws_id
     local origin_addr = session.origin_addr
+    local target_info = find_window_info(target_addr)
+    local target_is_min = target_info and target_info.minimized == true
 
     clear_session_state()
+    clear_hidden_toggle()
 
     if target_addr and target_addr ~= "" then
-      if target_addr ~= origin_addr then
+      if target_is_min then
+        restore_minimized_window(target_addr, target_ws_id)
+      elseif target_addr ~= origin_addr then
         if focus_window_address(target_addr) then
           mru_push(target_addr)
         end
@@ -687,9 +1313,16 @@ function M.setup(opts)
     clear_session_state()
   end
 
-  local function make_win_info(win, ws_id)
+  local function make_win_info(win, ws_id, is_minimized, saved_x, saved_y)
     local w, h = extract_size(win.size)
     local x, y = extract_pos(win.at)
+    local sx, sy
+    if is_minimized then
+      sx = saved_x or x
+      sy = saved_y or y
+    else
+      sx, sy = get_effective_top_left(win)
+    end
     return {
       address = win.address,
       class = win.class or "",
@@ -700,6 +1333,9 @@ function M.setup(opts)
       height = h,
       x = x,
       y = y,
+      sort_x = sx,
+      sort_y = sy,
+      minimized = is_minimized == true,
       focus_history_id = win.focus_history_id or 999999,
       fullscreen = (win.fullscreen or 0) ~= 0,
       floating = win.floating == true,
@@ -750,7 +1386,10 @@ function M.setup(opts)
     return new_grp
   end
 
-  local function build_session(exclude_addr)
+  local function build_session(exclude_addr, include_minimized)
+    if include_minimized == nil then
+      include_minimized = true
+    end
     local logical_w, logical_h, mon_name = get_active_monitor_logical_size()
     local active = hl.get_active_window()
     if active and exclude_addr and active.address == exclude_addr then
@@ -775,49 +1414,62 @@ function M.setup(opts)
       origin_ws_id = (#workspaces > 0) and workspaces[1].id or 1
     end
 
-    if not ws_by_id[origin_ws_id] then
-      table.insert(workspaces, { id = origin_ws_id, name = tostring(origin_ws_id) })
-      table.sort(workspaces, function(a, b)
-        return a.id < b.id
-      end)
+    local function ensure_ws_entry(ws_id)
+      if ws_id and ws_id > 0 and not ws_by_id[ws_id] then
+        local entry = { id = ws_id, name = tostring(ws_id) }
+        ws_by_id[ws_id] = entry
+        table.insert(workspaces, entry)
+      end
     end
+
+    ensure_ws_entry(origin_ws_id)
+
+    -- Collect minimized windows grouped by their remembered workspace when requested (Alt+Tab).
+    local minimized_by_ws = {}
+    if include_minimized then
+      local min_list = get_minimized_windows()
+      for _, win in ipairs(min_list) do
+        if not exclude_addr or win.address ~= exclude_addr then
+          local na = fmt_addr(win.address)
+          local meta = minimized_meta[na]
+          local mws = parse_minimized_from_tag(win) or (meta and meta.ws_id) or origin_ws_id
+          local saved_cx = parse_saved_x_tag(win) or (meta and meta.cx) or nil
+          local saved_cy = parse_saved_y_tag(win) or (meta and meta.cy) or nil
+          ensure_ws_entry(mws)
+          minimized_by_ws[mws] = minimized_by_ws[mws] or {}
+          table.insert(minimized_by_ws[mws], make_win_info(win, mws, true, saved_cx, saved_cy))
+        end
+      end
+    end
+
+    table.sort(workspaces, function(a, b)
+      return a.id < b.id
+    end)
 
     local origin_addr = (active and active.address and active.workspace and active.workspace.id and active.workspace.id > 0)
       and active.address or nil
 
     local groups = {}
-    local origin_group_idx = 1
 
     for _, ws in ipairs(workspaces) do
       local raw_wins = get_visible_workspace_windows(ws.id)
       local win_infos = {}
       for _, win in ipairs(raw_wins) do
         if not exclude_addr or win.address ~= exclude_addr then
-          table.insert(win_infos, make_win_info(win, ws.id))
+          table.insert(win_infos, make_win_info(win, ws.id, false, nil))
+        end
+      end
+      if minimized_by_ws[ws.id] then
+        for _, mw in ipairs(minimized_by_ws[ws.id]) do
+          table.insert(win_infos, mw)
         end
       end
 
-      -- Sort windows within each workspace by MRU order (origin window first in current workspace).
+      -- Sort windows within each workspace in reading order (scrolling: left->right;
+      -- tiled/dwindle: top-to-bottom rows, left-to-right within each row), matching taskbar 1:1.
+      local is_scrolling = is_scrolling_workspace(ws.id)
       table.sort(win_infos, function(a, b)
-        if ws.id == origin_ws_id then
-          if a.address == origin_addr then
-            return true
-          end
-          if b.address == origin_addr then
-            return false
-          end
-        end
-        local ra, rb = mru_rank(a.address), mru_rank(b.address)
-        if ra ~= rb then
-          return ra < rb
-        end
-        if a.focus_history_id ~= b.focus_history_id then
-          return a.focus_history_id < b.focus_history_id
-        end
-        if a.x ~= b.x then
-          return a.x < b.x
-        end
-        return a.y < b.y
+        return compare_reading_order(a, b, is_scrolling)
       end)
 
       if #win_infos > 0 or ws.id == origin_ws_id then
@@ -829,9 +1481,6 @@ function M.setup(opts)
           is_ephemeral = false,
           windows = win_infos,
         })
-        if ws.id == origin_ws_id then
-          origin_group_idx = #groups
-        end
       end
     end
 
@@ -916,8 +1565,9 @@ function M.setup(opts)
   end
 
   local function step_tab(dir)
+    clear_hidden_toggle()
     if not session.active then
-      build_session()
+      build_session(nil, true)
       if #session.cycle_order == 0 then
         -- Even if no windows exist anywhere, allow opening overlay when holding Alt
         if #session.groups == 0 then
@@ -936,16 +1586,31 @@ function M.setup(opts)
       elseif #session.cycle_order == 1 then
         session.selected_addr = session.cycle_order[1].address
         session.selected_ws_id = session.cycle_order[1].workspace_id
-      else
-        -- If origin_win is at cycle_order[1], forward picks [2] (prev MRU), reverse picks [#cycle_order].
+      elseif dir == 1 then
+        -- First Alt+Tab selects the last active (MRU) window.
         local has_origin = (session.origin_addr ~= nil and session.cycle_order[1].address == session.origin_addr)
-        local start_idx
-        if has_origin then
-          start_idx = (dir == 1) and 2 or #session.cycle_order
-        else
-          start_idx = (dir == 1) and 1 or #session.cycle_order
+        local target = session.cycle_order[has_origin and 2 or 1]
+        session.selected_addr = target.address
+        session.selected_ws_id = target.workspace_id
+      else
+        -- First Alt+Shift+Tab selects the immediately left (previous) app in visual order.
+        local win_items = {}
+        for _, item in ipairs(session.visual_items) do
+          if item.address and item.win_info then
+            table.insert(win_items, item.win_info)
+          end
         end
-        local target = session.cycle_order[start_idx]
+        local origin_vidx = 1
+        if session.origin_addr then
+          for i, w in ipairs(win_items) do
+            if w.address == session.origin_addr then
+              origin_vidx = i
+              break
+            end
+          end
+        end
+        local prev_vidx = ((origin_vidx - 2) % #win_items) + 1
+        local target = win_items[prev_vidx]
         session.selected_addr = target.address
         session.selected_ws_id = target.workspace_id
       end
@@ -1181,12 +1846,13 @@ function M.setup(opts)
   super_release_timer:set_enabled(false)
 
   local function step_super_tab(dir)
+    clear_hidden_toggle()
     if session.active then
       cancel_session()
     end
 
     if not super_session.active then
-      build_session()
+      build_session(nil, false)
       local items = {}
       for _, item in ipairs(session.visual_items) do
         if item.address and item.win_info then
@@ -1263,7 +1929,7 @@ function M.setup(opts)
       hide_overlay()
       return
     end
-    build_session()
+    build_session(nil, true)
     session.id = session.id + 1
     session.active = true
     session.overlay_visible = true
@@ -1283,8 +1949,13 @@ function M.setup(opts)
   -- Global callbacks invoked from Switcher.qml on mouse interaction.
   _G._better_alt_tab_commit_click = function(addr)
     if not session.active then
-      focus_window_address(addr)
-      mru_push(addr)
+      local win = find_any_window_by_addr(addr)
+      if win and is_window_minimized(win) then
+        restore_minimized_window(win, nil)
+      else
+        focus_window_address(addr)
+        mru_push(addr)
+      end
       hide_overlay()
       return
     end
@@ -1346,9 +2017,28 @@ function M.setup(opts)
   end
 
   -- Track window focus and lifecycle.
+  hl.on("window.open", function(win)
+    record_non_fs_geom(win)
+    notify_taskbar_refresh()
+  end)
+
+  hl.on("window.fullscreen", function()
+    notify_taskbar_refresh()
+  end)
+
+  hl.on("window.move_to_workspace", function()
+    notify_taskbar_refresh()
+  end)
+
   hl.on("window.active", function(win)
     if not win or not win.address then
       return
+    end
+    record_non_fs_geom(win)
+    if last_hidden_toggle and not last_hidden_toggle.grace then
+      if win.address ~= last_hidden_toggle.fallback_addr then
+        clear_hidden_toggle()
+      end
     end
     if super_session.active then
       if super_session.expected_addr and win.address == super_session.expected_addr then
@@ -1373,11 +2063,22 @@ function M.setup(opts)
     mru_push(win.address)
   end)
 
+  hl.on("workspace.active", function(ws)
+    if last_hidden_toggle and not last_hidden_toggle.grace then
+      if not ws or ws.id ~= last_hidden_toggle.ws_id then
+        clear_hidden_toggle()
+      end
+    end
+  end)
+
   hl.on("window.close", function(win)
     if not win or not win.address then
       return
     end
     mru_remove(win.address)
+    min_stack_remove(win.address)
+    cached_geom[fmt_addr(win.address)] = nil
+    notify_taskbar_refresh()
     if super_session.active then
       for i = #super_session.items, 1, -1 do
         if super_session.items[i].address == win.address then
@@ -1395,7 +2096,7 @@ function M.setup(opts)
       local prev_ws = session.selected_ws_id
       local prev_visual_idx = find_visual_index()
 
-      build_session(win.address)
+      build_session(win.address, true)
 
       if prev_sel and prev_sel ~= win.address and find_window_info(prev_sel) then
         session.selected_addr = prev_sel
@@ -1415,13 +2116,20 @@ function M.setup(opts)
     end
   end)
 
-  -- Detect Alt / Super release immediately on keyboard event.
-  hl.on("input.keyboard.key", function()
+  -- Detect Alt / Super release immediately on keyboard event, and clear
+  -- virtual hidden-window toggle if the user starts typing in another app.
+  hl.on("input.keyboard.key", function(ev)
     if session.active and not is_alt_held() then
       commit_session()
     end
     if super_session.active and not is_super_held() then
       finish_super_session()
+    end
+    if last_hidden_toggle and not last_hidden_toggle.grace then
+      local is_press = (type(ev) ~= "table") or (ev.state == 1 or ev.pressed == true or ev.down == true)
+      if is_press and not (is_super_held() or hl.is_key_down("m") or hl.is_key_down("M")) then
+        clear_hidden_toggle()
+      end
     end
   end)
 
@@ -1482,58 +2190,24 @@ function M.setup(opts)
     hl.bind("Return", function() commit_session() end)
   end)
 
-  -- Shared horizontal neighbor helper for edge-aware focus and move bindings.
-  local function has_horizontal_neighbor(win, wins, dir)
-    local wx = extract_pos(win.at)
-    local ww = extract_size(win.size)
-    local wcx = wx + ww / 2
-    for _, other in ipairs(wins) do
-      if other.address ~= win.address then
-        local ox = extract_pos(other.at)
-        local ow = extract_size(other.size)
-        local ocx = ox + ow / 2
-        if dir == "r" and ocx > wcx + 10 then
-          return true
-        elseif dir == "l" and ocx < wcx - 10 then
-          return true
-        end
-      end
-    end
-    return false
-  end
-
-  local function get_tiled_workspace_windows(ws_id)
-    local out = {}
-    for _, w in ipairs(hl.get_workspace_windows(tostring(ws_id))) do
-      if w.mapped and not w.hidden and not w.floating and w.address then
-        table.insert(out, w)
-      end
-    end
-    return out
-  end
-
-  -- Optional feature: edge-aware horizontal focus browsing across occupied workspaces.
+  -- Optional feature: edge-aware reading-order focus browsing across occupied workspaces.
   if enable_edge_focus then
-    local function pick_edge_window(wins, edge)
-      local sorted = {}
+    local function pick_target_workspace_window(wins, ws_id, edge)
+      -- Preserve target workspace's own fullscreen/maximized state if it already has one.
       for _, w in ipairs(wins) do
-        local x, y = extract_pos(w.at)
-        local ww = extract_size(w.size)
-        table.insert(sorted, { win = w, cx = x + ww / 2, y = y })
-      end
-      table.sort(sorted, function(a, b)
-        if edge == "left" then
-          if math.abs(a.cx - b.cx) > 10 then return a.cx < b.cx end
-          return a.y < b.y
-        else
-          if math.abs(a.cx - b.cx) > 10 then return a.cx > b.cx end
-          return a.y < b.y
+        if (w.fullscreen or 0) ~= 0 then
+          return w
         end
-      end)
-      return sorted[1] and sorted[1].win or nil
+      end
+      local entries = sort_ws_windows_reading_order(wins, ws_id)
+      if #entries == 0 then
+        return nil
+      end
+      return (edge == "left") and entries[1].win or entries[#entries].win
     end
 
     local function focus_or_next_workspace(dir)
+      clear_hidden_toggle()
       local active = hl.get_active_window()
       local active_ws = hl.get_active_workspace()
       local active_mon = hl.get_active_monitor()
@@ -1548,9 +2222,20 @@ function M.setup(opts)
 
       if active and active.address and cur_ws_id then
         local cur_wins = get_visible_workspace_windows(cur_ws_id)
-        if has_horizontal_neighbor(active, cur_wins, dir) then
-          hl.dispatch(hl.dsp.focus({ direction = dir }))
-          return
+        local entries = sort_ws_windows_reading_order(cur_wins, cur_ws_id)
+        local cur_idx = nil
+        for i, e in ipairs(entries) do
+          if e.address == active.address then
+            cur_idx = i
+            break
+          end
+        end
+        if cur_idx then
+          local next_idx = cur_idx + (dir == "r" and 1 or -1)
+          if next_idx >= 1 and next_idx <= #entries then
+            focus_window_address(entries[next_idx].address)
+            return
+          end
         end
       end
 
@@ -1599,29 +2284,55 @@ function M.setup(opts)
         return
       end
 
-      local target_win = pick_edge_window(target_entry.wins, dir == "r" and "left" or "right")
+      local target_win = pick_target_workspace_window(target_entry.wins, target_entry.id, dir == "r" and "left" or "right")
       if target_win then
         hl.dispatch(hl.dsp.focus({ window = "address:" .. target_win.address }))
         hl.dispatch(hl.dsp.window.bring_to_top())
       end
     end
 
-    _G._better_alt_tab_edge_focus = focus_or_next_workspace
+    local function focus_vertical_neighbor(dir)
+      clear_hidden_toggle()
+      local active = hl.get_active_window()
+      if not active or not active.address then return end
+      local ws_id = active.workspace and active.workspace.id or nil
+      if not ws_id or ws_id <= 0 then return end
 
-    o.rebind(edge_focus_left_key, "Focus left window or previous workspace", function()
+      local cur_wins = get_visible_workspace_windows(ws_id)
+      local neighbor = find_vertical_neighbor(active, cur_wins, dir)
+      if neighbor then
+        focus_window_address(neighbor.address)
+      end
+    end
+
+    _G._better_alt_tab_edge_focus = focus_or_next_workspace
+    _G._better_alt_tab_vertical_focus = focus_vertical_neighbor
+
+    o.rebind(edge_focus_left_key, "Focus previous window or previous workspace", function()
       focus_or_next_workspace("l")
     end, { repeating = true })
 
-    o.rebind(edge_focus_right_key, "Focus right window or next workspace", function()
+    o.rebind(edge_focus_right_key, "Focus next window or next workspace", function()
       focus_or_next_workspace("r")
+    end, { repeating = true })
+
+    o.rebind(edge_focus_up_key, "Focus window directly above", function()
+      focus_vertical_neighbor("u")
+    end, { repeating = true })
+
+    o.rebind(edge_focus_down_key, "Focus window directly below", function()
+      focus_vertical_neighbor("d")
     end, { repeating = true })
   else
     _G._better_alt_tab_edge_focus = nil
+    _G._better_alt_tab_vertical_focus = nil
   end
 
-  -- Optional feature: edge-aware horizontal swap & cross-workspace window move.
+  -- Optional feature: reading-order swap within workspace & order-preserving cross-workspace move
+  -- with 10 <-> 1 wraparound.
   if enable_edge_move then
     local function swap_or_move_workspace(dir)
+      clear_hidden_toggle()
       local active = hl.get_active_window()
       if not active or not active.address or active.floating then
         hl.dispatch(hl.dsp.window.swap({ direction = dir }))
@@ -1634,63 +2345,94 @@ function M.setup(opts)
       end
 
       local tiled = get_tiled_workspace_windows(ws_id)
-      if has_horizontal_neighbor(active, tiled, dir) then
-        hl.dispatch(hl.dsp.window.swap({ direction = dir }))
-        return
+      local entries = sort_ws_windows_reading_order(tiled, ws_id)
+      local cur_idx = nil
+      for i, e in ipairs(entries) do
+        if e.address == active.address then
+          cur_idx = i
+          break
+        end
       end
 
+      if cur_idx then
+        local next_idx = cur_idx + (dir == "r" and 1 or -1)
+        if next_idx >= 1 and next_idx <= #entries then
+          local neighbor = entries[next_idx]
+          if (active.fullscreen or 0) ~= 0 then
+            unset_window_fullscreen(active)
+          end
+          hl.dispatch(hl.dsp.window.swap({ target = "address:" .. neighbor.address }))
+          notify_taskbar_refresh()
+          return
+        end
+      end
+
+      -- At the start/end of the current workspace: move to prev/next workspace with 10 <-> 1 wrap.
       local block = math.floor((ws_id - 1) / 10)
       local slot = ((ws_id - 1) % 10) + 1
-      local next_slot = slot + (dir == "r" and 1 or -1)
-      if next_slot < 1 or next_slot > 10 then
-        return
-      end
-
+      local next_slot = (dir == "r") and ((slot % 10) + 1) or (((slot - 2) % 10) + 1)
       local target_ws_id = block * 10 + next_slot
       local existing_target = get_tiled_workspace_windows(target_ws_id)
       local moved_addr = active.address
+
+      -- If moving into a non-empty workspace (or moving a maximized/fullscreen window into one),
+      -- clear maximized/fullscreen on the target workspace and moved window so tiling & ripple-swap work.
+      if #existing_target > 0 then
+        unset_window_fullscreen(active)
+        unset_workspace_fullscreen(target_ws_id)
+      end
 
       hl.dispatch(hl.dsp.window.move({
         workspace = tostring(target_ws_id),
         follow = true,
         window = "address:" .. moved_addr,
       }))
+      hl.dispatch(hl.dsp.focus({ window = "address:" .. moved_addr }))
+      hl.dispatch(hl.dsp.window.bring_to_top())
 
       if #existing_target == 0 then
+        notify_taskbar_refresh()
         return
       end
 
-      local settle_dir = (dir == "r") and "l" or "r"
-      local function settle_edge(steps_left)
-        if steps_left <= 0 then
-          return
-        end
-        local wins = get_tiled_workspace_windows(target_ws_id)
-        local me = nil
-        for _, w in ipairs(wins) do
-          if w.address == moved_addr then
-            me = w
-            break
-          end
-        end
-        if not me then
-          return
-        end
-        if has_horizontal_neighbor(me, wins, settle_dir) then
-          hl.dispatch(hl.dsp.focus({ window = "address:" .. moved_addr }))
-          hl.dispatch(hl.dsp.window.swap({ direction = settle_dir }))
-          hl.timer(function()
-            settle_edge(steps_left - 1)
-          end, { type = "oneshot", timeout = 15 })
-        end
+      -- Moving right -> insert at #1 (top-left); moving left -> insert at #last,
+      -- ripple-swapping so all existing windows preserve their exact relative order.
+      local target_idx = (dir == "r") and 1 or -1
+      hl.timer(function()
+        ripple_window_to_index(moved_addr, target_ws_id, target_idx, #existing_target + 3, notify_taskbar_refresh)
+      end, { type = "oneshot", timeout = 30 })
+    end
+
+    local function swap_vertical_neighbor(dir)
+      clear_hidden_toggle()
+      local active = hl.get_active_window()
+      if not active or not active.address or active.floating then
+        return
+      end
+      local ws_id = active.workspace and active.workspace.id or nil
+      if not ws_id or ws_id <= 0 then
+        return
       end
 
-      hl.timer(function()
-        settle_edge(#existing_target + 2)
-      end, { type = "oneshot", timeout = 20 })
+      local tiled = get_tiled_workspace_windows(ws_id)
+      local neighbor = find_vertical_neighbor(active, tiled, dir)
+      if not neighbor then
+        return
+      end
+
+      if (active.fullscreen or 0) ~= 0 then
+        unset_window_fullscreen(active)
+      end
+      if (neighbor.fullscreen or 0) ~= 0 then
+        unset_window_fullscreen(neighbor)
+      end
+
+      hl.dispatch(hl.dsp.window.swap({ target = "address:" .. neighbor.address }))
+      notify_taskbar_refresh()
     end
 
     _G._better_alt_tab_edge_move = swap_or_move_workspace
+    _G._better_alt_tab_vertical_swap = swap_vertical_neighbor
 
     o.rebind(edge_move_left_key, "Swap window left or move to previous workspace", function()
       swap_or_move_workspace("l")
@@ -1699,180 +2441,42 @@ function M.setup(opts)
     o.rebind(edge_move_right_key, "Swap window right or move to next workspace", function()
       swap_or_move_workspace("r")
     end)
+
+    o.rebind(edge_move_up_key, "Swap with window directly above", function()
+      swap_vertical_neighbor("u")
+    end)
+
+    o.rebind(edge_move_down_key, "Swap with window directly below", function()
+      swap_vertical_neighbor("d")
+    end)
   else
     _G._better_alt_tab_edge_move = nil
+    _G._better_alt_tab_vertical_swap = nil
   end
 
   -- Optional feature: dock-independent hide/unhide (special:minimized + omarchy-minimized-from-<ws>).
   if enable_minimize then
-    local MINIMIZED_WS = "special:minimized"
-    local TAG_PREFIX = "omarchy-minimized-from-"
-    local minimized_stack = {}
+    -- Keep every minimized window centered & full-size (no dwindle quadrant splitting)
+    -- so hiding always slides cleanly down toward bottom-center and Alt+Tab previews stay sharp.
+    hl.workspace_rule({
+      workspace = MINIMIZED_WS,
+      layout = "monocle",
+    })
 
-    local function fmt_addr(addr)
-      if not addr then return nil end
-      local s = tostring(addr):gsub("^%s+", ""):gsub("%s+$", ""):lower()
-      if s == "" then return nil end
-      if not s:match("^0x") then s = "0x" .. s end
-      return s
-    end
-
-    local function min_stack_remove(addr)
-      local target = fmt_addr(addr)
-      for i = #minimized_stack, 1, -1 do
-        if minimized_stack[i].address == target then
-          table.remove(minimized_stack, i)
-        end
-      end
-    end
-
-    local function min_stack_push(addr, ws_id)
-      local target = fmt_addr(addr)
-      if not target then return end
-      min_stack_remove(target)
-      table.insert(minimized_stack, 1, { address = target, workspace_id = ws_id })
-    end
-
-    local function parse_minimized_from_tag(win)
-      for _, tag in ipairs(win.tags or {}) do
-        local clean = tostring(tag):gsub("%*$", "")
-        local ws = clean:match("^omarchy%-minimized%-from%-(%d+)$")
-        if ws then
-          return tonumber(ws)
-        end
-      end
-      return nil
-    end
-
-    local function clear_minimized_tags(win)
-      local target = "address:" .. win.address
-      for _, tag in ipairs(win.tags or {}) do
-        local clean = tostring(tag):gsub("%*$", "")
-        if clean:match("^omarchy%-minimized%-from%-%d+$") then
-          hl.dispatch(hl.dsp.window.tag({ tag = "-" .. clean, window = target }))
-        end
-      end
-    end
-
-    local function find_any_window_by_addr(addr)
-      local wanted = fmt_addr(addr)
-      if not wanted then return nil end
-      for _, w in ipairs(hl.get_windows()) do
-        if fmt_addr(w.address) == wanted then
-          return w
-        end
-      end
-      return nil
-    end
-
-    local function get_minimized_windows()
-      local by_addr = {}
-      local list = {}
-      for _, w in ipairs(hl.get_workspace_windows(MINIMIZED_WS)) do
-        if w.mapped and w.address then
-          local na = fmt_addr(w.address)
-          by_addr[na] = w
-          table.insert(list, w)
-        end
-      end
-      return list, by_addr
-    end
-
-    local function unhide_window(current_ws_only)
-      local active_ws = hl.get_active_workspace()
-      local cur_ws_id = (active_ws and active_ws.id and active_ws.id > 0) and active_ws.id or nil
-      local list, by_addr = get_minimized_windows()
-      if #list == 0 then
-        return false
-      end
-
-      local chosen = nil
-      local restore_ws = nil
-
-      if cur_ws_id then
-        for _, entry in ipairs(minimized_stack) do
-          local w = by_addr[entry.address]
-          if w and (entry.workspace_id == cur_ws_id or parse_minimized_from_tag(w) == cur_ws_id) then
-            chosen = w
-            restore_ws = cur_ws_id
-            break
-          end
-        end
-        if not chosen then
-          for i = #list, 1, -1 do
-            local w = list[i]
-            if parse_minimized_from_tag(w) == cur_ws_id then
-              chosen = w
-              restore_ws = cur_ws_id
-              break
-            end
-          end
-        end
-      end
-
-      if not chosen and not current_ws_only then
-        for _, entry in ipairs(minimized_stack) do
-          local w = by_addr[entry.address]
-          if w then
-            chosen = w
-            restore_ws = parse_minimized_from_tag(w) or entry.workspace_id or cur_ws_id or 1
-            break
-          end
-        end
-        if not chosen then
-          chosen = list[#list]
-          restore_ws = parse_minimized_from_tag(chosen) or cur_ws_id or 1
-        end
-      end
-
-      if not chosen then
-        return false
-      end
-
-      local target = "address:" .. chosen.address
-      clear_minimized_tags(chosen)
-      min_stack_remove(chosen.address)
-      hl.dispatch(hl.dsp.window.move({ workspace = tostring(restore_ws), follow = true, window = target }))
-      hl.dispatch(hl.dsp.focus({ window = target }))
-      hl.dispatch(hl.dsp.window.bring_to_top())
-      return true
-    end
-
-    local function minimize_window(addr)
-      local win = addr and find_any_window_by_addr(addr) or hl.get_active_window()
-      if not win or not win.address or not win.workspace or not win.workspace.id or win.workspace.id <= 0 then
-        if not addr then
-          unhide_window(false)
-        end
-        return
-      end
-
-      local ws_id = win.workspace.id
-      local target = "address:" .. win.address
-
-      if win.pinned then
-        hl.dispatch(hl.dsp.window.pin({ window = target }))
-      end
-
-      clear_minimized_tags(win)
-      hl.dispatch(hl.dsp.window.tag({ tag = "+" .. TAG_PREFIX .. tostring(ws_id), window = target }))
-      min_stack_push(win.address, ws_id)
-      hl.dispatch(hl.dsp.window.move({ workspace = MINIMIZED_WS, follow = false, window = target }))
-      hl.dispatch(hl.dsp.focus({ workspace = tostring(ws_id) }))
-    end
-
-    hl.on("window.close", function(win)
-      if win and win.address then
-        min_stack_remove(win.address)
-      end
-    end)
+    -- Animate hiding/unhiding windows sliding down toward / up from the bottom taskbar.
+    hl.window_rule({
+      name = "better-alt-tab-minimize-anim",
+      match = { tag = ANIM_TAG },
+      animation = "slide bottom",
+    })
 
     _G._better_alt_tab_minimize = minimize_window
     _G._better_alt_tab_unhide = function()
       return unhide_window(false)
     end
+    _G._better_alt_tab_restore = restore_minimized_window
 
-    o.rebind(minimize_key, "Minimize window (or unhide when empty)", function()
+    o.rebind(minimize_key, "Minimize / restore window (toggle)", function()
       minimize_window(nil)
     end)
 
@@ -1884,6 +2488,7 @@ function M.setup(opts)
   else
     _G._better_alt_tab_minimize = nil
     _G._better_alt_tab_unhide = nil
+    _G._better_alt_tab_restore = nil
   end
 end
 

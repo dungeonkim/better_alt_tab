@@ -1,6 +1,7 @@
 {
   "emptyWorkspace": "Workspace %1 (Empty)",
   "currentBadge": "Current",
+  "hiddenBadge": "Hidden",
   "workspacePrefix": "WS %1",
   "untitledWindow": "Untitled",
   "hintTab": "Tab",
