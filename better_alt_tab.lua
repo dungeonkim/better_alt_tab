@@ -163,6 +163,9 @@ function M.setup(opts)
   opts = opts or {}
   local next_key = opts.next_key or "ALT + TAB"
   local prev_key = opts.prev_key or "ALT + SHIFT + TAB"
+  local enable_super_tab = opts.enable_super_tab ~= false
+  local super_next_key = opts.super_next_key or "SUPER + TAB"
+  local super_prev_key = opts.super_prev_key or "SUPER + SHIFT + TAB"
   local poll_ms = opts.poll_ms or 30
   local overlay_delay_ms = opts.overlay_delay_ms ~= nil and opts.overlay_delay_ms or 300
   local keep_fullscreen_on_top = opts.keep_fullscreen_on_top ~= false
@@ -270,10 +273,23 @@ function M.setup(opts)
     return hl.is_key_down("Alt_L") or hl.is_key_down("Alt_R")
   end
 
+  local function is_super_held()
+    return hl.is_key_down("Super_L") or hl.is_key_down("Super_R")
+  end
+
   -- Validate key lookup on load.
   local _ = is_alt_held()
+  local _ = is_super_held()
+
+  local super_session = {
+    active = false,
+    items = {},
+    idx = 1,
+    expected_addr = nil,
+  }
 
   local release_timer
+  local super_release_timer
   local overlay_timer
 
   local function write_state_file(payload)
@@ -1092,6 +1108,114 @@ function M.setup(opts)
   end, { type = "repeat", timeout = poll_ms })
   release_timer:set_enabled(false)
 
+  local function finish_super_session()
+    if super_release_timer then
+      super_release_timer:set_enabled(false)
+    end
+    if not super_session.active then
+      return
+    end
+    local chosen = super_session.items[super_session.idx]
+    super_session.active = false
+    super_session.items = {}
+    super_session.idx = 1
+    super_session.expected_addr = nil
+
+    local current = hl.get_active_window()
+    if current and current.address then
+      mru_push(current.address)
+    elseif chosen and chosen.address then
+      mru_push(chosen.address)
+    end
+  end
+
+  super_release_timer = hl.timer(function()
+    if not super_session.active then
+      super_release_timer:set_enabled(false)
+      return
+    end
+    if not is_super_held() then
+      finish_super_session()
+    end
+  end, { type = "repeat", timeout = poll_ms })
+  super_release_timer:set_enabled(false)
+
+  local function step_super_tab(dir)
+    if session.active then
+      cancel_session()
+    end
+
+    if not super_session.active then
+      build_session()
+      local items = {}
+      for _, item in ipairs(session.visual_items) do
+        if item.address and item.win_info then
+          table.insert(items, item.win_info)
+        end
+      end
+      if #items == 0 then
+        return
+      end
+
+      local pick_idx = 1
+      if #items > 1 then
+        if dir == 1 then
+          -- First Super+Tab selects the last active (MRU) window.
+          local has_origin = (session.origin_addr ~= nil and #session.cycle_order > 0 and session.cycle_order[1].address == session.origin_addr)
+          local mru_target = has_origin and session.cycle_order[2] or session.cycle_order[1]
+          if mru_target then
+            for i, w in ipairs(items) do
+              if w.address == mru_target.address then
+                pick_idx = i
+                break
+              end
+            end
+          end
+        else
+          -- First Super+Shift+Tab steps backward from the current window in visual order.
+          local origin_idx = 1
+          if session.origin_addr then
+            for i, w in ipairs(items) do
+              if w.address == session.origin_addr then
+                origin_idx = i
+                break
+              end
+            end
+          end
+          pick_idx = ((origin_idx - 2) % #items) + 1
+        end
+      end
+
+      super_session.active = true
+      super_session.items = items
+      super_session.idx = pick_idx
+      if super_release_timer then
+        super_release_timer:set_enabled(true)
+      end
+
+      local target = items[pick_idx]
+      if target then
+        super_session.expected_addr = target.address
+        focus_window_address(target.address)
+      end
+      return
+    end
+
+    -- Subsequent Super+Tab / Super+Shift+Tab while holding Super:
+    -- immediately step forward/backward along the visual window list.
+    if #super_session.items == 0 then
+      finish_super_session()
+      return
+    end
+
+    super_session.idx = ((super_session.idx - 1 + dir) % #super_session.items) + 1
+    local target = super_session.items[super_session.idx]
+    if target then
+      super_session.expected_addr = target.address
+      focus_window_address(target.address)
+    end
+  end
+
   -- Global preview/test helper (opens overlay snapshot without requiring physical Alt hold).
   _G._better_alt_tab_preview = function(show)
     if show == false then
@@ -1186,6 +1310,18 @@ function M.setup(opts)
     if not win or not win.address then
       return
     end
+    if super_session.active then
+      if super_session.expected_addr and win.address == super_session.expected_addr then
+        return
+      end
+      super_session.active = false
+      super_session.items = {}
+      super_session.idx = 1
+      super_session.expected_addr = nil
+      if super_release_timer then
+        super_release_timer:set_enabled(false)
+      end
+    end
     if session.active then
       if session.closing_grace then
         mru_push(win.address)
@@ -1202,6 +1338,16 @@ function M.setup(opts)
       return
     end
     mru_remove(win.address)
+    if super_session.active then
+      for i = #super_session.items, 1, -1 do
+        if super_session.items[i].address == win.address then
+          table.remove(super_session.items, i)
+          if super_session.idx > #super_session.items then
+            super_session.idx = math.max(1, #super_session.items)
+          end
+        end
+      end
+    end
     if session.active then
       -- Refresh layout cleanly if a window closed mid-session, keeping the same visual slot selected.
       local was_visible = session.overlay_visible
@@ -1229,10 +1375,13 @@ function M.setup(opts)
     end
   end)
 
-  -- Detect Alt release immediately on keyboard event.
+  -- Detect Alt / Super release immediately on keyboard event.
   hl.on("input.keyboard.key", function()
     if session.active and not is_alt_held() then
       commit_session()
+    end
+    if super_session.active and not is_super_held() then
+      finish_super_session()
     end
   end)
 
@@ -1244,6 +1393,16 @@ function M.setup(opts)
   o.rebind(prev_key, "Focus on previous window (MRU + live switcher)", function()
     step_tab(-1)
   end, { repeating = true })
+
+  if enable_super_tab then
+    o.rebind(super_next_key, "Instant focus next window (MRU + list order)", function()
+      step_super_tab(1)
+    end, { repeating = true })
+
+    o.rebind(super_prev_key, "Instant focus previous window (reverse list order)", function()
+      step_super_tab(-1)
+    end, { repeating = true })
+  end
 
   -- Submap active while Alt is held: handles Tab, Shift+Tab, Arrows, 1-9/0 workspaces, Esc, Enter.
   hl.define_submap(SUBMAP_NAME, function()

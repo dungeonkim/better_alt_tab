@@ -20,6 +20,9 @@ Windows-style MRU `Alt + Tab` with a **workspace-grouped live window preview ove
    - `Esc`: Cancel without switching.
    - Release `Alt` (or press `Enter` / click a preview card): Focus the selected window or workspace and close.
 
+4. **Instant `Super + Tab` / `Super + Shift + Tab` (no overlay)**:
+   - Uses the exact same switching order as `Alt + Tab` (first press jumps to the last active MRU app, subsequent presses step forward/backward along the workspace window list), except focus switches **immediately on `Tab` key-down** without showing the overlay.
+
 ## Quick Install
 
 ```bash
@@ -37,6 +40,9 @@ This installs:
 require("hypr.better_alt_tab").setup({
   next_key = "ALT + TAB",                    -- forward cycle keybind
   prev_key = "ALT + SHIFT + TAB",            -- reverse cycle keybind
+  enable_super_tab = true,                   -- also bind Super+Tab / Super+Shift+Tab for instant headless switching
+  super_next_key = "SUPER + TAB",            -- instant forward keybind
+  super_prev_key = "SUPER + SHIFT + TAB",    -- instant reverse keybind
   overlay_delay_ms = 300,                    -- delay (ms) while holding Alt before showing the overlay
   poll_ms = 30,                              -- Alt release fallback check interval (ms, active only during session)
   keep_fullscreen_on_top = true,             -- lower allowed_over_fullscreen floating windows when focusing a fullscreen window
